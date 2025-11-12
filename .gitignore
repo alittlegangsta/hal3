@@ -1,0 +1,47 @@
+# 忽略 Python 缓存和字节码
+__pycache__/
+*.pyc
+
+# 忽略你指定的目录
+# 注意：末尾的斜杠 / 表示这是一个文件夹
+data/
+outputs/
+
+# 忽略所有 .log 文件
+*.log
+
+# ----------------------------------------------------
+# 以下是一些“常常会加入”的、推荐的忽略项
+# ----------------------------------------------------
+
+# 操作系统和编辑器产生的临时文件
+
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# Windows
+Thumbs.db
+ehthumbs.db
+desktop.ini
+
+# VS Code 编辑器
+.vscode/
+
+# PyCharm / IntelliJ 编辑器
+.idea/
+
+# 虚拟环境目录
+# 如果你的虚拟环境文件夹在项目内部（例如叫 venv 或 .venv）
+venv/
+.venv/
+
+# 依赖管理
+*.egg-info/
+build/
+dist/
+*.egg
+
+# 笔记本临时文件
+.ipynb_checkpoints/
