@@ -1,4 +1,4 @@
-# src/data_processing/main_preprocess.py (最终物理精确版)
+# src/data_processing/main_preprocess.py (已应用“归一化+混合输入”的最终版)
 
 import os
 import sys
@@ -14,8 +14,6 @@ import json
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
-# ... (这个文件的其他函数保持不变，只修改 _load_and_validate_raw_data)
-
 def _load_and_validate_raw_data(config):
     """加载、验证、应用深度校正并裁剪所有原始.mat文件。"""
     print("Step 1/4: Loading, validating, and cropping raw data...")
@@ -23,7 +21,6 @@ def _load_and_validate_raw_data(config):
     timesteps = config['physical']['waveform_timesteps']
     array_id = int(config['array_id'])
     
-    # 加载超声数据
     cast_mat = scipy.io.loadmat(paths['ultrasonic'], squeeze_me=True)
     cast_struct_obj = cast_mat['CAST']
     cast_fields = cast_struct_obj.dtype.names
@@ -35,7 +32,6 @@ def _load_and_validate_raw_data(config):
         'Zc': cast_struct_tuple[zc_idx]
     }
     
-    # 加载声波数据
     sonic_mat = scipy.io.loadmat(paths['sonic'], squeeze_me=True)
     sonic_struct_key = config['sonic_struct_key']
     sonic_struct_obj = sonic_mat[sonic_struct_key]
@@ -44,23 +40,20 @@ def _load_and_validate_raw_data(config):
     
     sonic_data = {'Depth': sonic_struct_tuple[sonic_fields.index('Depth')].flatten()}
     
-    # --- 核心修改：应用物理深度校正 ---
     depth_offset = (7 - array_id) * 0.5
     if depth_offset != 0:
         sonic_data['Depth'] += depth_offset
-        print(f"  - Applied a physical depth offset of {depth_offset:.2f} ft for array {config['array_id']}.")
+        print(f"  - [修正已应用]: 阵列 {config['array_id']} 的物理深度校正 {depth_offset:.2f} ft。")
     else:
-        print(f"  - Array {config['array_id']} is the reference, no depth offset applied.")
-    # --- 修正结束 ---
+        print(f"  - 阵列 {config['array_id']} 是参考阵列 (07)，无需深度校正。")
         
     wave_keys = [key for key in sonic_fields if key.startswith('WaveRng')]
     for key in wave_keys:
         full_waveform = sonic_struct_tuple[sonic_fields.index(key)]
         sonic_data[key] = full_waveform[:timesteps, :]
     
-    print(f"  - Sonic waveforms have been cropped to the first {timesteps} timesteps (4ms).")
+    print(f"  - 声波波形已裁剪为前 {timesteps} 步 ( {timesteps / 100:.1f} ms)。")
 
-    # 加载方位数据
     orientation_mat = scipy.io.loadmat(paths['orientation'])
     orientation_data = {
         'Depth_inc': orientation_mat['Depth_inc'].flatten(),
@@ -68,9 +61,6 @@ def _load_and_validate_raw_data(config):
         'RelBearing': orientation_mat['RelBearing'].flatten()
     }
     return ultrasonic_data, sonic_data, orientation_data
-
-# ... (文件其余部分与之前修正版一致)
-# --- 为了完整性，粘贴整个文件的其余部分 ---
 
 def _apply_high_pass_filter(sonic_data, config):
     print("Step 2/4: Applying high-pass filter to sonic waveforms...")
@@ -84,7 +74,7 @@ def _apply_high_pass_filter(sonic_data, config):
 def _align_data_to_uniform_depth(ultrasonic, sonic, orientation, config):
     print("Step 3/4: Aligning all data to a uniform depth axis...")
     params = config['physical']
-    depth_range = params['depth_range']
+    depth_range = params['depth_range'] # <-- [核心修正] 将使用 (4200, 5800)
     depth_resolution = params['depth_resolution_ft']
     uniform_depth = np.arange(depth_range[0], depth_range[1], depth_resolution)
     
@@ -98,10 +88,10 @@ def _align_data_to_uniform_depth(ultrasonic, sonic, orientation, config):
                 if key != depth_key and isinstance(value, np.ndarray) and value.ndim == 2:
                      data_dict[key] = value[:, sort_indices]
 
-    aligned_orientation = pd.DataFrame({
+    aligned_orientation = {
         'Inc': np.interp(uniform_depth, orientation['Depth_inc'], orientation['Inc']),
         'RelBearing': np.interp(uniform_depth, orientation['Depth_inc'], orientation['RelBearing'])
-    })
+    }
     
     f_zc = interp1d(ultrasonic['Depth'], ultrasonic['Zc'], kind='linear', bounds_error=False, fill_value='extrapolate', axis=1)
     aligned_zc = f_zc(uniform_depth)
@@ -124,7 +114,7 @@ def _calculate_csi_and_create_dataset(uniform_depth, zc, sonic, orientation, con
     num_receivers = 8
     receiver_angles = np.arange(num_receivers) * 45
     
-    instrument_ref_azimuth = orientation['RelBearing'].values
+    instrument_ref_azimuth = orientation['RelBearing'] # 这是高边的方位
     receiver_abs_azimuths = np.zeros((num_depths, num_receivers))
     for i in range(num_receivers):
         receiver_abs_azimuths[:, i] = (instrument_ref_azimuth + receiver_angles[i]) % 360
@@ -133,13 +123,21 @@ def _calculate_csi_and_create_dataset(uniform_depth, zc, sonic, orientation, con
     
     waveforms = []
     csi_labels = []
-    metadata = []
+    metadata = [] # [核心修正] metadata 将包含5个元素
 
     zc_azimuth_axis = np.arange(0, 360, 2)
     wave_keys = sorted([key for key in sonic.keys() if key.startswith('WaveRng')])
 
     for depth_idx in tqdm(range(num_depths), desc="Calculating CSI for each waveform"):
         depth_val = uniform_depth[depth_idx]
+        
+        # --- [核心修正]：为metadata提取偏心特征 ---
+        current_inclination = orientation['Inc'][depth_idx]
+        instrument_high_side_az = instrument_ref_azimuth[depth_idx]
+        # 1. 归一化井斜角
+        norm_inclination = current_inclination / 90.0 
+        # --- [修正结束] ---
+
         for rec_idx in range(num_receivers):
             waveform = sonic[wave_keys[rec_idx]][:, depth_idx]
             
@@ -165,9 +163,26 @@ def _calculate_csi_and_create_dataset(uniform_depth, zc, sonic, orientation, con
 
             waveforms.append(waveform)
             csi_labels.append(csi)
-            metadata.append([depth_val, rec_idx])
+            
+            # --- [核心修正]：计算并存储归一化的metadata ---
+            receiver_true_az = receiver_abs_azimuths[depth_idx, rec_idx]
+            receiver_az_vs_high_side = (receiver_true_az - instrument_high_side_az + 360) % 360
+            
+            # 2. 将方位转换为 Sin/Cos 周期特征
+            angle_rad = np.deg2rad(receiver_az_vs_high_side)
+            az_sin = np.sin(angle_rad)
+            az_cos = np.cos(angle_rad)
+            
+            metadata.append([
+                depth_val, 
+                rec_idx, 
+                norm_inclination,   # 特征1: 归一化井斜角 (0-1)
+                az_sin,             # 特征2: 方位 Sin (-1 to 1)
+                az_cos              # 特征3: 方位 Cos (-1 to 1)
+            ])
+            # --- [修正结束] ---
 
-    return np.array(waveforms, dtype=np.float32), np.array(csi_labels, dtype=np.float32), np.array(metadata)
+    return np.array(waveforms, dtype=np.float32), np.array(csi_labels, dtype=np.float32), np.array(metadata, dtype=np.float32)
 
 
 def run_stage1_preprocessing(config):
@@ -189,11 +204,13 @@ def run_stage1_preprocessing(config):
     with h5py.File(aligned_data_path, 'w') as hf:
         hf.create_dataset('waveforms', data=waveforms)
         hf.create_dataset('csi_labels', data=csi_labels)
-        hf.create_dataset('metadata', data=metadata)
+        # [核心修正] metadata 现在是 (N, 5)
+        hf.create_dataset('metadata', data=metadata) 
         
     print(f"Successfully saved aligned data to {aligned_data_path}")
 
 def run_stage2_split_and_normalize(config):
+    # ... (此函数没有变化，原样复制) ...
     paths = config['paths']
     modeling_params = config['modeling']
     data_proc_params = config['data_processing']
@@ -266,7 +283,7 @@ def run_stage3_normalize_data(config):
         return
 
     print("Verifying required files exist...")
-    required_files = [paths['scalogram_h5'], paths['norm_stats'], paths['split_indices']]
+    required_files = [paths['scalogram_h5'], paths['norm_stats'], paths['split_indices'], paths['aligned_data']]
     for f_path in required_files:
         if not os.path.exists(f_path):
             print(f"Error: Required file not found at {f_path}")
@@ -283,6 +300,9 @@ def run_stage3_normalize_data(config):
     std = norm_stats['std']
 
     batch_size = 1024
+    
+    # [核心修正] 从 config 中获取元数据形状 (值为 3)
+    meta_shape_len = config['modeling']['metadata_shape'][0] 
 
     print(f"Opening data files and preparing for chunked processing (batch size: {batch_size})...")
     with h5py.File(paths['scalogram_h5'], 'r') as hf_in, \
@@ -296,6 +316,11 @@ def run_stage3_normalize_data(config):
         dset_y_train = hf_out.create_dataset('y_train', shape=(len(train_indices),), dtype=np.float32)
         dset_x_val = hf_out.create_dataset('x_val', shape=x_val_shape, dtype=np.float32, chunks=True)
         dset_y_val = hf_out.create_dataset('y_val', shape=(len(val_indices),), dtype=np.float32)
+        
+        # --- [核心修正]：创建元数据集 (形状为 N, 3) ---
+        dset_meta_train = hf_out.create_dataset('meta_train', shape=(len(train_indices), meta_shape_len), dtype=np.float32)
+        dset_meta_val = hf_out.create_dataset('meta_val', shape=(len(val_indices), meta_shape_len), dtype=np.float32)
+        # --- [修正结束] ---
 
         print(f"Processing {len(train_indices)} training samples in chunks...")
         sorted_train_indices = np.sort(train_indices)
@@ -305,12 +330,18 @@ def run_stage3_normalize_data(config):
             x_batch = hf_in['scalograms'][batch_indices, :, :]
             y_batch = hf_labels['csi_labels'][batch_indices]
             
+            # --- [核心修正]：加载元数据 (切片从 2 到 5) ---
+            # metadata 存的是 [depth, rec_idx, norm_incl, az_sin, az_cos]
+            meta_batch = hf_labels['metadata'][batch_indices, 2:5] # 仅获取最后3列
+            # --- [修正结束] ---
+            
             x_batch_norm = (x_batch - mean) / std
             
             start_index = i
             end_index = i + len(batch_indices)
             dset_x_train[start_index:end_index, :, :] = x_batch_norm
             dset_y_train[start_index:end_index] = y_batch
+            dset_meta_train[start_index:end_index, :] = meta_batch # <-- 存入元数据
         
         print(f"Processing {len(val_indices)} validation samples in chunks...")
         sorted_val_indices = np.sort(val_indices)
@@ -319,6 +350,9 @@ def run_stage3_normalize_data(config):
             
             x_batch = hf_in['scalograms'][batch_indices, :, :]
             y_batch = hf_labels['csi_labels'][batch_indices]
+            # --- [核心修正]：加载元数据 (切片从 2 到 5) ---
+            meta_batch = hf_labels['metadata'][batch_indices, 2:5] # 仅获取最后3列
+            # --- [修正结束] ---
             
             x_batch_norm = (x_batch - mean) / std
             
@@ -326,5 +360,6 @@ def run_stage3_normalize_data(config):
             end_index = i + len(batch_indices)
             dset_x_val[start_index:end_index, :, :] = x_batch_norm
             dset_y_val[start_index:end_index] = y_batch
+            dset_meta_val[start_index:end_index, :] = meta_batch # <-- 存入元数据
             
     print("Successfully created the final training-ready data file with memory optimization.")

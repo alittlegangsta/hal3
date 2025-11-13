@@ -1,4 +1,4 @@
-# src/interpretation/generate_analysis_candidates.py (最终版 - 垂直排列)
+# src/interpretation/generate_analysis_candidates.py (已修正为支持双输入模型)
 
 import os
 import sys
@@ -16,6 +16,7 @@ sys.path.append(project_root)
 
 # 动态导入配置函数和复用函数
 from config import get_config
+# [核心修正] 导入新签名的 grad_cam 和 run_analysis (为了 _calculate_cwt_frequencies_khz)
 from src.interpretation.run_analysis import _calculate_cwt_frequencies_khz
 from src.interpretation.grad_cam import make_gradcam_heatmap, superimpose_gradcam
 
@@ -34,6 +35,7 @@ def generate_candidates(config, num_per_category=3):
     physical_params = config['physical']
 
     print("正在加载模型和数据...")
+    # ... (文件检查保持不变) ...
     required_files = {
         'model': paths['model_checkpoint'],
         'training_data': paths['training_ready_data'],
@@ -50,6 +52,9 @@ def generate_candidates(config, num_per_category=3):
     with h5py.File(required_files['training_data'], 'r') as hf:
         x_val = hf['x_val'][:]
         y_val = hf['y_val'][:]
+        # --- [核心修正]：加载元数据 ---
+        meta_val = hf['meta_val'][:]
+        # --- [修正结束] ---
     
     aligned_data_file = h5py.File(required_files['aligned_data'], 'r')
     waveforms_dset = aligned_data_file['waveforms']
@@ -57,7 +62,9 @@ def generate_candidates(config, num_per_category=3):
     val_indices_map = split_indices['val_indices']
 
     x_val_processed = np.expand_dims(x_val, axis=-1)
-    y_pred = model.predict(x_val_processed, batch_size=model_params['batch_size']).flatten()
+    # --- [核心修正]：使用双输入进行预测 ---
+    y_pred = model.predict([x_val_processed, meta_val], batch_size=model_params['batch_size']).flatten()
+    # --- [修正结束] ---
     
     df_val = pd.DataFrame({'true_csi': y_val, 'pred_csi': y_pred})
     bins = [c[1] for c in data_proc_params['csi_bins']] + [1.0]
@@ -70,7 +77,7 @@ def generate_candidates(config, num_per_category=3):
     os.makedirs(output_dir, exist_ok=True)
     print(f"\n候选样本的图表将被保存在: {output_dir}")
 
-    last_conv_layer_name = [layer.name for layer in model.layers if isinstance(layer, tf.keras.layers.Conv2D)][-1]
+    last_conv_layer_name = [layer.name for layer in model.layers if layer.name.startswith('conv2d')][-1]
     
     freqs_khz = _calculate_cwt_frequencies_khz(config)
     time_ms = np.arange(physical_params['waveform_timesteps']) * (1 / physical_params['sampling_rate_hz']) * 1000
@@ -89,20 +96,21 @@ def generate_candidates(config, num_per_category=3):
         print(f"  - 挑选出的样本序号 (Validation Set Index): {sample_indices}")
 
         for idx in sample_indices:
-            # --- 核心修改：修改子图布局和尺寸 ---
-            fig, axes = plt.subplots(2, 1, figsize=(12, 12)) # 2行1列，高度加倍
+            fig, axes = plt.subplots(2, 1, figsize=(12, 12)) 
             
-            # --- 上方子图：注意力热力图 (axes[0]) ---
+            # --- [核心修正]：准备双输入 ---
             img_array = np.expand_dims(x_val[idx], axis=(0, -1))
-            heatmap = make_gradcam_heatmap(img_array, model, last_conv_layer_name).astype(np.float32)
+            meta_array = np.expand_dims(meta_val[idx], axis=0)
+            
+            heatmap = make_gradcam_heatmap(img_array, meta_array, model, last_conv_layer_name).astype(np.float32)
             superimposed_img = superimpose_gradcam(x_val[idx], heatmap)
+            # --- [修正结束] ---
             
             axes[0].imshow(superimposed_img, extent=extent, aspect='auto', origin='lower')
             axes[0].set_title("Attention Heatmap", fontsize=16)
             axes[0].set_ylabel("Frequency (kHz)", fontsize=12)
-            axes[0].set_xlim(0, 4)
+            axes[0].set_xlim(0, 4) # 假设时间轴仍然是 4ms
             
-            # --- 下方子图：高通滤波波形图 (axes[1]) ---
             global_hdf5_index = val_indices_map[idx]
             waveform = waveforms_dset[global_hdf5_index]
             
@@ -110,16 +118,15 @@ def generate_candidates(config, num_per_category=3):
             axes[1].set_title("High-Pass Filtered Waveform", fontsize=16)
             axes[1].set_xlabel("Time (ms)", fontsize=12)
             axes[1].set_ylabel("Amplitude", fontsize=12)
-            axes[1].set_xlim(0, 4)
+            axes[1].set_xlim(0, 4) # 假设时间轴仍然是 4ms
             axes[1].grid(True, linestyle='--', alpha=0.6)
             
-            # 设置总标题
             main_title = (f"Candidate for Analysis - Array: {array_id} - Category: {quality_level}\n"
                           f"Validation Set Index: {idx} (Global Index: {global_hdf5_index})\n"
                           f"True CSI: {df_val.loc[idx, 'true_csi']:.3f}, Predicted CSI: {df_val.loc[idx, 'pred_csi']:.3f}")
             fig.suptitle(main_title, fontsize=18)
             
-            plt.tight_layout(rect=[0, 0.03, 1, 0.95]) # 调整布局以适应总标题
+            plt.tight_layout(rect=[0, 0.03, 1, 0.95]) 
             
             output_path = os.path.join(output_dir, f"candidate_{quality_level}_index_{idx}_comparison.png")
             plt.savefig(output_path, dpi=150)
