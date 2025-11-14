@@ -1,4 +1,4 @@
-# config.py (已应用“归一化+混合输入”的最终版)
+# config.py (方案B：混合输入模型版)
 
 import os
 
@@ -14,7 +14,7 @@ ORIENTATION_PATH = os.path.join(RAW_DATA_DIR, 'D2_XSI_RelBearing_Inclination.mat
 # --- 数据处理的共享物理参数 ---
 PHYSICAL_PARAMS = {
     # --- [核心修正]: 切换到新的、偏心数据可靠的深度范围 ---
-    'depth_range': (2732.0, 4131.9), # <-- 新的
+    'depth_range': (4200, 5600), # <-- 新的
     
     'depth_resolution_ft': 0.14,
     'sampling_rate_hz': 100000,
@@ -24,17 +24,17 @@ PHYSICAL_PARAMS = {
     'vertical_window_size': 2.0,
     'cwt_wavelet_name': 'cmor1.5-1.0',
     'cwt_scales_num': 150,
-    'cwt_freq_range_khz': (2, 28), 
+    'cwt_freq_range_khz': (1, 30), # 保持 (1, 30)
     'cwt_batch_size': 2048,
-    'waveform_timesteps': 300, # 保持 4ms
+    'waveform_timesteps': 400, # 保持 4ms
 }
 
 # --- 模型训练的共享参数 ---
 MODELING_CONFIG = {
     'input_shape': (PHYSICAL_PARAMS['cwt_scales_num'], PHYSICAL_PARAMS['waveform_timesteps'], 1),
     
-    # --- [核心修正]: 元数据形状变为3 (归一化井斜, 方位sin, 方位cos) ---
-    'metadata_shape': (3,), 
+    # --- [核心修正]: 混合输入模型的元数据形状 ---
+    'metadata_shape': (3,), # (归一化井斜, 方位sin, 方位cos)
     
     'validation_split': 0.2,
     'random_seed': 42,

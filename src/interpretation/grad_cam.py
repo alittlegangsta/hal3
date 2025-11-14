@@ -1,24 +1,20 @@
-# src/interpretation/grad_cam.py (已修正为支持双输入模型)
+# src/interpretation/grad_cam.py (方案B：混合输入模型版)
 
 import tensorflow as tf
 import numpy as np
 import matplotlib.cm as cm
 from scipy.ndimage import zoom
 
-# --- [核心修正]：修改函数签名以接受元数据 ---
 def make_gradcam_heatmap(img_array, meta_array, model, last_conv_layer_name):
     """
     为给定的(混合输入)图像和模型生成Grad-CAM热力图。
     """
-    
-    # --- [核心修正]：Grad-CAM模型现在必须包含两个输入 ---
     grad_model = tf.keras.models.Model(
         [model.inputs[0], model.inputs[1]], # 两个输入
         [model.get_layer(last_conv_layer_name).output, model.output]
     )
     
     with tf.GradientTape() as tape:
-        # --- [核心修正]：传递两个输入 ---
         last_conv_layer_output, preds = grad_model([img_array, meta_array])
         class_channel = preds[0]
 

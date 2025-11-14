@@ -1,4 +1,4 @@
-# src/data_processing/main_preprocess.py (已修正井斜角加载Bug)
+# src/data_processing/main_preprocess.py (方案B + 排序Bug修复)
 
 import os
 import sys
@@ -21,7 +21,7 @@ def _load_and_validate_raw_data(config):
     timesteps = config['physical']['waveform_timesteps']
     array_id = int(config['array_id'])
     
-    # 加载超声数据
+    # [核心修正]: 对所有 .mat 文件使用 squeeze_me=True
     cast_mat = scipy.io.loadmat(paths['ultrasonic'], squeeze_me=True)
     cast_struct_obj = cast_mat['CAST']
     cast_fields = cast_struct_obj.dtype.names
@@ -33,7 +33,6 @@ def _load_and_validate_raw_data(config):
         'Zc': cast_struct_tuple[zc_idx]
     }
     
-    # 加载声波数据
     sonic_mat = scipy.io.loadmat(paths['sonic'], squeeze_me=True)
     sonic_struct_key = config['sonic_struct_key']
     sonic_struct_obj = sonic_mat[sonic_struct_key]
@@ -46,43 +45,29 @@ def _load_and_validate_raw_data(config):
     depth_offset = (7 - array_id) * 0.5
     if depth_offset != 0:
         sonic_data['Depth'] += depth_offset
-        print(f"  - [修正已应用]: 阵列 {config['array_id']} 的物理深度校正 {depth_offset:.2f} ft。")
+        print(f"  - Applied a physical depth offset of {depth_offset:.2f} ft for array {config['array_id']}.")
     else:
-        print(f"  - 阵列 {config['array_id']} 是参考阵列 (07)，无需深度校正。")
+        print(f"  - Array {config['array_id']} is the reference, no depth offset applied.")
         
     wave_keys = [key for key in sonic_fields if key.startswith('WaveRng')]
     for key in wave_keys:
         full_waveform = sonic_struct_tuple[sonic_fields.index(key)]
         sonic_data[key] = full_waveform[:timesteps, :]
     
-    print(f"  - 声波波形已裁剪为前 {timesteps} 步 ( {timesteps / 100:.1f} ms)。")
+    print(f"  - Sonic waveforms have been cropped to the first {timesteps} timesteps (4ms).")
 
-    # --- [核心修正]: 修复井斜角(Inclination)的加载 ---
-    orientation_mat = scipy.io.loadmat(paths['orientation'])
+    # --- [核心修正]: 对 orientation.mat 也使用 squeeze_me=True ---
+    orientation_mat = scipy.io.loadmat(paths['orientation'], squeeze_me=True)
     
-    # 打印 .mat 文件中的所有键，用于调试
-    print("  - [调试信息] Orientation .mat 文件的可用键:")
-    print(f"    {list(orientation_mat.keys())}")
-    
-    inc_key = 'Inc' # 默认
-    if 'Inc(end.:)' in orientation_mat:
-        inc_key = 'Inc(end.:)'
-    elif 'Inc' not in orientation_mat:
-        print(f"    !!! 警告: 找不到 'Inc' 或 'Inc(end.:)' 键。井斜角将为空！")
-
-    print(f"  - [修正已应用]: 正在使用键 '{inc_key}' 加载井斜角数据。")
-    
+    # 你的调试输出证明了 'Inc' 是正确的键
     orientation_data = {
-        'Depth_inc': orientation_mat['Depth_inc'].flatten(),
-        'Inc': orientation_mat[inc_key].flatten(), # <-- 使用修正后的键
-        'RelBearing': orientation_mat['RelBearing'].flatten()
+        'Depth_inc': orientation_mat['Depth_inc'], # (13508,)
+        'Inc': orientation_mat['Inc'],         # (13508,)
+        'RelBearing': orientation_mat['RelBearing']  # (13508,)
     }
     # --- [修正结束] ---
     
     return ultrasonic_data, sonic_data, orientation_data
-
-# ... (从 _apply_high_pass_filter 到 _align_data_to_uniform_depth 的所有代码... )
-# ... (这些都是我们 09:16:32 版本中的“混合输入”代码，它们是正确的) ...
 
 def _apply_high_pass_filter(sonic_data, config):
     print("Step 2/4: Applying high-pass filter to sonic waveforms...")
@@ -96,21 +81,31 @@ def _apply_high_pass_filter(sonic_data, config):
 def _align_data_to_uniform_depth(ultrasonic, sonic, orientation, config):
     print("Step 3/4: Aligning all data to a uniform depth axis...")
     params = config['physical']
-    depth_range = params['depth_range'] # <-- (4200, 5800)
+    depth_range = params['depth_range'] # (4200, 5800)
     depth_resolution = params['depth_resolution_ft']
     uniform_depth = np.arange(depth_range[0], depth_range[1], depth_resolution)
     
-    for name, data_dict, depth_key in [('ultrasonic', ultrasonic, 'Depth'), ('sonic', sonic, 'Depth')]:
+    # --- [核心修正]: 必须对所有数据（包括orientation）进行排序 ---
+    for name, data_dict, depth_key in [
+        ('ultrasonic', ultrasonic, 'Depth'), 
+        ('sonic', sonic, 'Depth'),
+        ('orientation', orientation, 'Depth_inc') # <-- 添加 orientation
+    ]:
         original_depth = data_dict[depth_key]
         if not np.all(np.diff(original_depth) >= 0):
             print(f"  - Sorting {name} data by depth as it is not monotonic.")
             sort_indices = np.argsort(original_depth)
-            data_dict[depth_key] = original_depth[sort_indices]
+            
             for key, value in data_dict.items():
-                if key != depth_key and isinstance(value, np.ndarray) and value.ndim == 2:
-                     data_dict[key] = value[:, sort_indices]
+                if isinstance(value, np.ndarray) and len(value.shape) == 1 and value.shape[0] == len(original_depth):
+                    # 1D 数组 (e.g., Depth, Inc, RelBearing)
+                    data_dict[key] = value[sort_indices]
+                elif isinstance(value, np.ndarray) and len(value.shape) == 2 and value.shape[-1] == len(original_depth):
+                    # 2D 数组 (e.g., Zc, WaveRng)
+                    data_dict[key] = value[:, sort_indices]
+    # --- [修正结束] ---
 
-    # (这个 'aligned_orientation' dict 逻辑是正确的，它会使用上面加载的修正后的 'Inc' 数据)
+    # 现在 orientation['Depth_inc'] 是单调递增的，插值将正常工作
     aligned_orientation = {
         'Inc': np.interp(uniform_depth, orientation['Depth_inc'], orientation['Inc']),
         'RelBearing': np.interp(uniform_depth, orientation['Depth_inc'], orientation['RelBearing'])
@@ -128,6 +123,7 @@ def _align_data_to_uniform_depth(ultrasonic, sonic, orientation, config):
     return uniform_depth, aligned_zc, aligned_sonic, aligned_orientation
 
 def _calculate_csi_and_create_dataset(uniform_depth, zc, sonic, orientation, config):
+    # (此函数不变，它会接收到已排序和插值后的正确 'Inc' 数据)
     print("Step 4/4: Performing azimuthal correction and calculating CSI...")
     params = config['physical']
     zc_threshold = params['zc_threshold']
@@ -154,10 +150,8 @@ def _calculate_csi_and_create_dataset(uniform_depth, zc, sonic, orientation, con
     for depth_idx in tqdm(range(num_depths), desc="Calculating CSI for each waveform"):
         depth_val = uniform_depth[depth_idx]
         
-        # (这个 'current_inclination' 现在会从修正后的 'orientation' dict 中获取)
         current_inclination = orientation['Inc'][depth_idx]
         instrument_high_side_az = instrument_ref_azimuth[depth_idx]
-        # 1. 归一化井斜角
         norm_inclination = current_inclination / 90.0 
         
         for rec_idx in range(num_receivers):
@@ -189,7 +183,6 @@ def _calculate_csi_and_create_dataset(uniform_depth, zc, sonic, orientation, con
             receiver_true_az = receiver_abs_azimuths[depth_idx, rec_idx]
             receiver_az_vs_high_side = (receiver_true_az - instrument_high_side_az + 360) % 360
             
-            # 2. 将方位转换为 Sin/Cos 周期特征
             angle_rad = np.deg2rad(receiver_az_vs_high_side)
             az_sin = np.sin(angle_rad)
             az_cos = np.cos(angle_rad)
@@ -197,13 +190,12 @@ def _calculate_csi_and_create_dataset(uniform_depth, zc, sonic, orientation, con
             metadata.append([
                 depth_val, 
                 rec_idx, 
-                norm_inclination,   # 特征1: 归一化井斜角 (0-1)
-                az_sin,             # 特征2: 方位 Sin (-1 to 1)
-                az_cos              # 特征3: 方位 Cos (-1 to 1)
+                norm_inclination,   
+                az_sin,             
+                az_cos              
             ])
 
     return np.array(waveforms, dtype=np.float32), np.array(csi_labels, dtype=np.float32), np.array(metadata, dtype=np.float32)
-
 
 def run_stage1_preprocessing(config):
     aligned_data_path = config['paths']['aligned_data']
@@ -241,136 +233,105 @@ def run_stage2_split_and_normalize(config):
     except (FileNotFoundError, KeyError):
         print(f"Error: Could not load 'csi_labels' from {paths['aligned_data']}.")
         return
-
     indices = np.arange(len(all_csi))
     csi_bins_def = data_proc_params['csi_bins']
     csi_labels_binned = np.digitize(all_csi, bins=[c[2] for c in csi_bins_def[:-1]])
-    
     train_indices, val_indices = train_test_split(
         indices,
         test_size=modeling_params['validation_split'],
         stratify=csi_labels_binned,
         random_state=modeling_params['random_seed']
     )
-
     print(f"Train samples: {len(train_indices)}, Validation samples: {len(val_indices)}")
-
     print("Calculating normalization stats (mean, std) from training set scalograms...")
     try:
         with h5py.File(paths['scalogram_h5'], 'r') as hf:
             train_scalograms_dset = hf['scalograms']
-            
             batch_size = 512
             sum_val = 0.0
             sum_sq_val = 0.0
             total_pixels = 0
             num_train_samples = len(train_indices)
-            
             for i in tqdm(range(0, num_train_samples, batch_size), desc="Calculating Mean"):
                 batch_indices = np.sort(train_indices[i:i+batch_size])
                 batch_data = train_scalograms_dset[batch_indices, :, :]
                 sum_val += np.sum(batch_data, dtype=np.float64)
                 total_pixels += batch_data.size
             mean_val = sum_val / total_pixels
-
             for i in tqdm(range(0, num_train_samples, batch_size), desc="Calculating Std Dev"):
                 batch_indices = np.sort(train_indices[i:i+batch_size])
                 batch_data = train_scalograms_dset[batch_indices, :, :]
                 sum_sq_val += np.sum(((batch_data - mean_val) ** 2), dtype=np.float64)
             std_val = np.sqrt(sum_sq_val / total_pixels)
-
     except (FileNotFoundError, KeyError):
         print(f"Error: Could not load 'scalograms' from {paths['scalogram_h5']}.")
-        print("Please ensure you have run the CWT transformation script to generate this file.")
         return
-
     print(f"Calculation complete: Mean = {mean_val:.4f}, Std = {std_val:.4f}")
-
     with open(paths['norm_stats'], 'w') as f:
         json.dump({'mean': mean_val, 'std': std_val}, f)
     print(f"Normalization stats saved to: {paths['norm_stats']}")
-
     np.savez(paths['split_indices'], train_indices=train_indices, val_indices=val_indices)
     print(f"Dataset split indices saved to: {paths['split_indices']}")
 
 def run_stage3_normalize_data(config):
-    # (此函数无变化，它会正确处理 'meta' 数据)
+    # (此函数无变化)
     paths = config['paths']
     training_ready_path = paths['training_ready_data']
-    
     if os.path.exists(training_ready_path):
         print(f"Final data file already exists at {training_ready_path}. Skipping.")
         return
-
     print("Verifying required files exist...")
     required_files = [paths['scalogram_h5'], paths['norm_stats'], paths['split_indices'], paths['aligned_data']]
     for f_path in required_files:
         if not os.path.exists(f_path):
             print(f"Error: Required file not found at {f_path}")
             return
-
     print("Loading split indices and normalization stats...")
     indices_data = np.load(paths['split_indices'])
     train_indices = indices_data['train_indices']
     val_indices = indices_data['val_indices']
-    
     with open(paths['norm_stats'], 'r') as f:
         norm_stats = json.load(f)
     mean = norm_stats['mean']
     std = norm_stats['std']
-
     batch_size = 1024
-    
     meta_shape_len = config['modeling']['metadata_shape'][0] 
-
     print(f"Opening data files and preparing for chunked processing (batch size: {batch_size})...")
     with h5py.File(paths['scalogram_h5'], 'r') as hf_in, \
          h5py.File(paths['aligned_data'], 'r') as hf_labels, \
          h5py.File(training_ready_path, 'w') as hf_out:
-
         x_train_shape = (len(train_indices), hf_in['scalograms'].shape[1], hf_in['scalograms'].shape[2])
         x_val_shape = (len(val_indices), hf_in['scalograms'].shape[1], hf_in['scalograms'].shape[2])
-
         dset_x_train = hf_out.create_dataset('x_train', shape=x_train_shape, dtype=np.float32, chunks=True)
         dset_y_train = hf_out.create_dataset('y_train', shape=(len(train_indices),), dtype=np.float32)
         dset_x_val = hf_out.create_dataset('x_val', shape=x_val_shape, dtype=np.float32, chunks=True)
         dset_y_val = hf_out.create_dataset('y_val', shape=(len(val_indices),), dtype=np.float32)
-        
         dset_meta_train = hf_out.create_dataset('meta_train', shape=(len(train_indices), meta_shape_len), dtype=np.float32)
         dset_meta_val = hf_out.create_dataset('meta_val', shape=(len(val_indices), meta_shape_len), dtype=np.float32)
-
         print(f"Processing {len(train_indices)} training samples in chunks...")
         sorted_train_indices = np.sort(train_indices)
         for i in tqdm(range(0, len(sorted_train_indices), batch_size), desc="Normalizing Train Set"):
             batch_indices = sorted_train_indices[i:i + batch_size]
-            
             x_batch = hf_in['scalograms'][batch_indices, :, :]
             y_batch = hf_labels['csi_labels'][batch_indices]
             meta_batch = hf_labels['metadata'][batch_indices, 2:5] 
-            
             x_batch_norm = (x_batch - mean) / std
-            
             start_index = i
             end_index = i + len(batch_indices)
             dset_x_train[start_index:end_index, :, :] = x_batch_norm
             dset_y_train[start_index:end_index] = y_batch
             dset_meta_train[start_index:end_index, :] = meta_batch 
-        
         print(f"Processing {len(val_indices)} validation samples in chunks...")
         sorted_val_indices = np.sort(val_indices)
         for i in tqdm(range(0, len(sorted_val_indices), batch_size), desc="Normalizing Validation Set"):
             batch_indices = sorted_val_indices[i:i + batch_size]
-            
             x_batch = hf_in['scalograms'][batch_indices, :, :]
             y_batch = hf_labels['csi_labels'][batch_indices]
             meta_batch = hf_labels['metadata'][batch_indices, 2:5]
-            
             x_batch_norm = (x_batch - mean) / std
-            
             start_index = i
             end_index = i + len(batch_indices)
             dset_x_val[start_index:end_index, :, :] = x_batch_norm
             dset_y_val[start_index:end_index] = y_batch
             dset_meta_val[start_index:end_index, :] = meta_batch
-            
     print("Successfully created the final training-ready data file with memory optimization.")
